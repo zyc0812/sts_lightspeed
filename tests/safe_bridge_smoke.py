@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B2 smoke and privacy checks for game_ai_rl_sts_bridge."""
+"""B3 reward-entry smoke and privacy checks for game_ai_rl_sts_bridge."""
 
 from __future__ import annotations
 
@@ -250,16 +250,87 @@ def main() -> None:
     expect_error("unsupported_phase", session.step, 1, "choose:0")
     assert session.current() == options_decision
 
+    reward_decision = session.step(1, "choose:1")
+    assert reward_decision["step_index"] == 2
+    assert reward_decision["phase"] == "combat_reward"
+    reward_state = reward_decision["state"]
+    assert reward_state["player"] == state["player"]
+    assert reward_state["deck"] == state["deck"]
+    assert all(potion["id"] is None for potion in reward_state["potions"])
+    assert reward_state["screen"] == {
+        "source": "NEOW",
+        "rewards": (
+            {
+                "choice_index": 0,
+                "reward_type": "potion",
+                "potion_id": "HeartOfIron",
+                "can_claim": True,
+            },
+            {
+                "choice_index": 1,
+                "reward_type": "potion",
+                "potion_id": "Fruit Juice",
+                "can_claim": True,
+            },
+            {
+                "choice_index": 2,
+                "reward_type": "potion",
+                "potion_id": "ElixirPotion",
+                "can_claim": True,
+            },
+        ),
+        "can_proceed": True,
+    }
+    assert reward_decision["legal_actions"] == (
+        {
+            "action_id": "choose:0",
+            "kind": "choose",
+            "arguments": {"choice_index": 0},
+        },
+        {
+            "action_id": "choose:1",
+            "kind": "choose",
+            "arguments": {"choice_index": 1},
+        },
+        {
+            "action_id": "choose:2",
+            "kind": "choose",
+            "arguments": {"choice_index": 2},
+        },
+        {"action_id": "proceed", "kind": "proceed", "arguments": {}},
+    )
+    assert_safe_tree(reward_decision)
+
+    expect_error("stale_action", session.step, 1, "choose:1")
+    assert session.current() == reward_decision
+    expect_error("unknown_action", session.step, 2, "choose:99")
+    assert session.current() == reward_decision
+    expect_error("unsupported_phase", session.step, 2, "choose:0")
+    assert session.current() == reward_decision
+    expect_error("unsupported_phase", session.step, 2, "proceed")
+    assert session.current() == reward_decision
+
+    unsupported_seed = bridge.BridgeSession()
+    unsupported_seed.reset("IRONCLAD", 0, 3)
+    unsupported_options = unsupported_seed.step(0, "choose:0")
+    assert unsupported_options["state"]["screen"]["options"][1]["bonus_id"] != (
+        "THREE_SMALL_POTIONS"
+    )
+    expect_error("unsupported_phase", unsupported_seed.step, 1, "choose:1")
+    assert unsupported_seed.current() == unsupported_options
+    unsupported_seed.close()
+
     session.close()
     session.close()
     expect_error("closed_session", session.current)
     expect_error("closed_session", session.reset, "IRONCLAD", 0, 1)
-    expect_error("closed_session", session.step, 1, "choose:0")
+    expect_error("closed_session", session.step, 2, "choose:0")
 
     print(
         "safe bridge smoke passed:",
-        f"phase={options_decision['phase']}",
-        f"actions={len(options_decision['legal_actions'])}",
+        f"phase={reward_decision['phase']}",
+        f"actions={len(reward_decision['legal_actions'])}",
+        f"rewards={len(reward_state['screen']['rewards'])}",
         f"deck={len(state['deck'])}",
         f"map_nodes={len(state['map']['visible_nodes'])}",
     )

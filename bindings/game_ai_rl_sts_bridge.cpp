@@ -25,6 +25,7 @@ constexpr const char *ACTION_SCHEMA_VERSION = "game-ai-rl.action/1.0";
 enum class BridgeStage {
     INTRO,
     NEOW_OPTIONS,
+    POTION_REWARDS,
 };
 
 py::object freeze(py::dict value) {
@@ -41,6 +42,13 @@ const char *relic_id(sts::RelicId id) {
 
 const char *boss_id(sts::MonsterEncounter encounter) {
     return sts::monsterEncounterEnumNames[static_cast<int>(encounter)];
+}
+
+const char *potion_id(sts::Potion potion) {
+    if (potion <= sts::Potion::EMPTY_POTION_SLOT || potion > sts::Potion::WEAK_POTION) {
+        throw std::runtime_error("internal_error: invalid potion reward");
+    }
+    return sts::potionIds[static_cast<int>(potion)];
 }
 
 py::object build_run(const sts::GameContext &context) {
@@ -260,15 +268,87 @@ bool is_choose_action(const std::string &action_id, std::size_t count) {
     return false;
 }
 
+bool is_expected_three_potion_reward(const sts::GameContext &context) {
+    const auto &rewards = context.info.rewardsContainer;
+    if (context.screenState != sts::ScreenState::REWARDS ||
+        rewards.potionCount != 3 ||
+        rewards.goldRewardCount != 0 ||
+        rewards.cardRewardCount != 0 ||
+        rewards.relicCount != 0 ||
+        rewards.emeraldKey ||
+        rewards.sapphireKey) {
+        return false;
+    }
+    for (int index = 0; index < rewards.potionCount; ++index) {
+        if (rewards.potions.at(index) == sts::Potion::INVALID ||
+            rewards.potions.at(index) == sts::Potion::EMPTY_POTION_SLOT) {
+            return false;
+        }
+    }
+    return true;
+}
+
+py::object build_potion_reward_screen(const sts::GameContext &context) {
+    if (!is_expected_three_potion_reward(context)) {
+        throw std::runtime_error("internal_error: unexpected three-potion reward state");
+    }
+
+    py::list rewards;
+    for (int index = 0; index < context.info.rewardsContainer.potionCount; ++index) {
+        py::dict reward;
+        reward["choice_index"] = index;
+        reward["reward_type"] = "potion";
+        reward["potion_id"] = potion_id(context.info.rewardsContainer.potions.at(index));
+        reward["can_claim"] = context.potionCount < context.potionCapacity;
+        rewards.append(freeze(std::move(reward)));
+    }
+
+    py::dict screen;
+    screen["source"] = "NEOW";
+    screen["rewards"] = tuple_from(rewards);
+    screen["can_proceed"] = true;
+    return freeze(std::move(screen));
+}
+
+py::tuple build_potion_reward_actions(const sts::GameContext &context) {
+    py::list actions;
+    for (int index = 0; index < context.info.rewardsContainer.potionCount; ++index) {
+        py::dict arguments;
+        arguments["choice_index"] = index;
+
+        py::dict action;
+        action["action_id"] = "choose:" + std::to_string(index);
+        action["kind"] = "choose";
+        action["arguments"] = freeze(std::move(arguments));
+        actions.append(freeze(std::move(action)));
+    }
+
+    py::dict proceed;
+    proceed["action_id"] = "proceed";
+    proceed["kind"] = "proceed";
+    proceed["arguments"] = freeze(py::dict());
+    actions.append(freeze(std::move(proceed)));
+    return tuple_from(actions);
+}
+
+bool is_potion_reward_action(const std::string &action_id, std::size_t count) {
+    return action_id == "proceed" || is_choose_action(action_id, count);
+}
+
 py::object build_decision(
         const sts::GameContext &context,
         BridgeStage stage,
         std::uint64_t step_index) {
-    if (context.screenState != sts::ScreenState::EVENT_SCREEN || context.curEvent != sts::Event::NEOW) {
-        throw std::runtime_error("internal_error: expected Neow event");
-    }
     if (context.cc != sts::CharacterClass::IRONCLAD || context.ascension != 0) {
         throw std::runtime_error("internal_error: unsupported run configuration");
+    }
+    if (stage == BridgeStage::POTION_REWARDS) {
+        if (!is_expected_three_potion_reward(context)) {
+            throw std::runtime_error("internal_error: expected three-potion reward screen");
+        }
+    } else if (context.screenState != sts::ScreenState::EVENT_SCREEN ||
+               context.curEvent != sts::Event::NEOW) {
+        throw std::runtime_error("internal_error: expected Neow event");
     }
 
     py::dict state;
@@ -278,10 +358,16 @@ py::object build_decision(
     state["relics"] = build_relics(context);
     state["potions"] = build_potions(context);
     state["map"] = build_map(context);
-    if (stage == BridgeStage::INTRO) {
-        state["screen"] = build_intro_screen();
-    } else {
-        state["screen"] = build_neow_options_screen(context);
+    switch (stage) {
+        case BridgeStage::INTRO:
+            state["screen"] = build_intro_screen();
+            break;
+        case BridgeStage::NEOW_OPTIONS:
+            state["screen"] = build_neow_options_screen(context);
+            break;
+        case BridgeStage::POTION_REWARDS:
+            state["screen"] = build_potion_reward_screen(context);
+            break;
     }
 
     py::dict decision;
@@ -289,17 +375,21 @@ py::object build_decision(
     decision["observation_schema_version"] = OBSERVATION_SCHEMA_VERSION;
     decision["action_schema_version"] = ACTION_SCHEMA_VERSION;
     decision["step_index"] = step_index;
-    decision["phase"] = "event";
+    decision["phase"] = stage == BridgeStage::POTION_REWARDS
+            ? "combat_reward"
+            : "event";
     decision["state"] = freeze(std::move(state));
-    decision["legal_actions"] = build_choose_actions(
-            stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
+    decision["legal_actions"] = stage == BridgeStage::POTION_REWARDS
+            ? build_potion_reward_actions(context)
+            : build_choose_actions(
+                    stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
     return freeze(std::move(decision));
 }
 
 class BridgeSession {
 public:
     py::object reset(const std::string &character, int ascension, std::uint64_t seed_control) {
-        require_open();
+        require_usable();
         if (context_) {
             throw std::runtime_error("session_already_reset");
         }
@@ -320,7 +410,7 @@ public:
     }
 
     py::object current() const {
-        require_open();
+        require_usable();
         if (!context_) {
             throw std::runtime_error("session_not_reset");
         }
@@ -328,12 +418,23 @@ public:
     }
 
     py::object step(std::uint64_t expected_step_index, const std::string &action_id) {
-        require_open();
+        require_usable();
         if (!context_) {
             throw std::runtime_error("session_not_reset");
         }
         if (expected_step_index != step_index_) {
             throw std::runtime_error("stale_action: step index does not match current decision");
+        }
+
+        if (stage_ == BridgeStage::POTION_REWARDS) {
+            if (!is_potion_reward_action(
+                    action_id,
+                    context_->info.rewardsContainer.potionCount)) {
+                throw std::invalid_argument(
+                        "unknown_action: action is not legal for current decision");
+            }
+            throw std::runtime_error(
+                    "unsupported_phase: reward claiming is not implemented");
         }
 
         const std::size_t action_count = stage_ == BridgeStage::INTRO
@@ -342,14 +443,37 @@ public:
         if (!is_choose_action(action_id, action_count)) {
             throw std::invalid_argument("unknown_action: action is not legal for current decision");
         }
-        if (stage_ == BridgeStage::NEOW_OPTIONS) {
-            throw std::runtime_error(
-                    "unsupported_phase: B2 exposes Neow choices but does not execute them");
+        if (stage_ == BridgeStage::INTRO) {
+            auto decision = build_decision(
+                    *context_, BridgeStage::NEOW_OPTIONS, step_index_ + 1);
+            stage_ = BridgeStage::NEOW_OPTIONS;
+            ++step_index_;
+            return decision;
         }
 
-        stage_ = BridgeStage::NEOW_OPTIONS;
-        ++step_index_;
-        return build_decision(*context_, stage_, step_index_);
+        if (action_id != "choose:1" ||
+            context_->info.neowRewards.at(1).r != sts::Neow::Bonus::THREE_SMALL_POTIONS ||
+            context_->info.neowRewards.at(1).d != sts::Neow::Drawback::NONE) {
+            throw std::runtime_error(
+                    "unsupported_phase: only the reviewed three-potion option is implemented");
+        }
+
+        context_->chooseEventOption(1);
+        if (!is_expected_three_potion_reward(*context_)) {
+            faulted_ = true;
+            throw std::runtime_error(
+                    "internal_error: three-potion option reached an unexpected state");
+        }
+        try {
+            auto decision = build_decision(
+                    *context_, BridgeStage::POTION_REWARDS, step_index_ + 1);
+            stage_ = BridgeStage::POTION_REWARDS;
+            ++step_index_;
+            return decision;
+        } catch (...) {
+            faulted_ = true;
+            throw;
+        }
     }
 
     void close() {
@@ -364,9 +488,17 @@ private:
         }
     }
 
+    void require_usable() const {
+        require_open();
+        if (faulted_) {
+            throw std::runtime_error("faulted_session");
+        }
+    }
+
     std::unique_ptr<sts::GameContext> context_;
     BridgeStage stage_ = BridgeStage::INTRO;
     std::uint64_t step_index_ = 0;
+    bool faulted_ = false;
     bool closed_ = false;
 };
 
