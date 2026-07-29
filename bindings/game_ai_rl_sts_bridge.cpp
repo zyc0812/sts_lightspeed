@@ -34,7 +34,8 @@ enum class BridgeStage {
     NEOW_OPTIONS,
     POTION_REWARDS,
     MAP,
-    COMBAT,
+    COMBAT_INITIAL,
+    COMBAT_AFTER_STRIKE,
 };
 
 constexpr std::array<sts::Potion, 3> EXPECTED_NEOW_POTIONS = {
@@ -564,7 +565,87 @@ bool is_expected_first_combat_context(const sts::GameContext &context) {
            has_expected_reviewed_potions(context);
 }
 
-bool is_expected_first_combat_decision(
+int expected_starter_card_cost(sts::CardId id) {
+    switch (id) {
+        case sts::CardId::STRIKE_RED:
+        case sts::CardId::DEFEND_RED:
+            return 1;
+        case sts::CardId::BASH:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+bool is_expected_base_starter_card(const sts::CardInstance &card) {
+    const int expected_cost = expected_starter_card_cost(card.id);
+    return expected_cost >= 0 &&
+           !card.isUpgraded() &&
+           card.cost == expected_cost &&
+           card.costForTurn == expected_cost;
+}
+
+template<std::size_t N>
+bool hand_has_exact_ids(
+        const sts::BattleContext &battle,
+        const std::array<sts::CardId, N> &expected) {
+    if (battle.cards.cardsInHand != static_cast<int>(expected.size())) {
+        return false;
+    }
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto &card = battle.cards.hand.at(index);
+        if (card.id != expected.at(index) ||
+            !is_expected_base_starter_card(card)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template<typename Container>
+bool pile_has_exact_counts(
+        const Container &pile,
+        int strike_count,
+        int defend_count,
+        int bash_count) {
+    int actual_strikes = 0;
+    int actual_defends = 0;
+    int actual_bashes = 0;
+    for (const auto &card : pile) {
+        if (!is_expected_base_starter_card(card)) {
+            return false;
+        }
+        if (card.id == sts::CardId::STRIKE_RED) {
+            ++actual_strikes;
+        } else if (card.id == sts::CardId::DEFEND_RED) {
+            ++actual_defends;
+        } else if (card.id == sts::CardId::BASH) {
+            ++actual_bashes;
+        } else {
+            return false;
+        }
+    }
+    return actual_strikes == strike_count &&
+           actual_defends == defend_count &&
+           actual_bashes == bash_count &&
+           static_cast<int>(pile.size()) ==
+                   strike_count + defend_count + bash_count;
+}
+
+bool battle_has_expected_reviewed_potions(const sts::BattleContext &battle) {
+    if (battle.potionCount != static_cast<int>(EXPECTED_NEOW_POTIONS.size()) ||
+        battle.potionCapacity != static_cast<int>(EXPECTED_NEOW_POTIONS.size())) {
+        return false;
+    }
+    for (std::size_t index = 0; index < EXPECTED_NEOW_POTIONS.size(); ++index) {
+        if (battle.potions.at(index) != EXPECTED_NEOW_POTIONS.at(index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_expected_common_first_combat_decision(
         const sts::GameContext &context,
         const sts::BattleContext &battle) {
     return is_expected_first_combat_context(context) &&
@@ -572,17 +653,64 @@ bool is_expected_first_combat_decision(
            battle.encounter == sts::MonsterEncounter::CULTIST &&
            battle.outcome == sts::Outcome::UNDECIDED &&
            battle.inputState == sts::InputState::PLAYER_NORMAL &&
+           !battle.isBattleOver &&
+           battle.turn == 0 &&
            battle.getMonsterTurnNumber() == 1 &&
            battle.player.curHp == context.curHp &&
            battle.player.maxHp == context.maxHp &&
-           battle.player.energy == 3 &&
            battle.player.block == 0 &&
-           battle.potionCount == context.potionCount &&
-           battle.potionCapacity == context.potionCapacity &&
-           battle.cards.cardsInHand == 5 &&
+           battle_has_expected_reviewed_potions(battle) &&
            battle.monsters.monsterCount == 1 &&
+           battle.monsters.monstersAlive == 1 &&
            battle.monsters.arr.at(0).id == sts::MonsterId::CULTIST &&
+           battle.monsters.arr.at(0).maxHp == 51 &&
+           battle.monsters.arr.at(0).moveHistory[0] ==
+                   sts::MonsterMoveId::CULTIST_INCANTATION &&
+           battle.monsters.arr.at(0).block == 0 &&
            battle.monsters.arr.at(0).isTargetable();
+}
+
+bool is_expected_initial_combat_decision(
+        const sts::GameContext &context,
+        const sts::BattleContext &battle) {
+    constexpr std::array<sts::CardId, 5> EXPECTED_HAND = {
+            sts::CardId::STRIKE_RED,
+            sts::CardId::STRIKE_RED,
+            sts::CardId::BASH,
+            sts::CardId::DEFEND_RED,
+            sts::CardId::DEFEND_RED,
+    };
+    return is_expected_common_first_combat_decision(context, battle) &&
+           battle.player.energy == 3 &&
+           battle.player.cardsPlayedThisTurn == 0 &&
+           battle.monsters.arr.at(0).curHp == 51 &&
+           hand_has_exact_ids(battle, EXPECTED_HAND) &&
+           pile_has_exact_counts(battle.cards.drawPile, 3, 2, 0) &&
+           battle.cards.discardPile.empty() &&
+           battle.cards.exhaustPile.empty() &&
+           battle.actionQueue.size == 0 &&
+           battle.cardQueue.isEmpty();
+}
+
+bool is_expected_post_strike_combat_decision(
+        const sts::GameContext &context,
+        const sts::BattleContext &battle) {
+    constexpr std::array<sts::CardId, 4> EXPECTED_HAND = {
+            sts::CardId::STRIKE_RED,
+            sts::CardId::BASH,
+            sts::CardId::DEFEND_RED,
+            sts::CardId::DEFEND_RED,
+    };
+    return is_expected_common_first_combat_decision(context, battle) &&
+           battle.player.energy == 2 &&
+           battle.player.cardsPlayedThisTurn == 1 &&
+           battle.monsters.arr.at(0).curHp == 45 &&
+           hand_has_exact_ids(battle, EXPECTED_HAND) &&
+           pile_has_exact_counts(battle.cards.drawPile, 3, 2, 0) &&
+           pile_has_exact_counts(battle.cards.discardPile, 1, 0, 0) &&
+           battle.cards.exhaustPile.empty() &&
+           battle.actionQueue.size == 0 &&
+           battle.cardQueue.isEmpty();
 }
 
 py::object build_combat_card(
@@ -802,10 +930,15 @@ py::object build_decision(
         if (!is_expected_map_start(context)) {
             throw std::runtime_error("internal_error: expected map start");
         }
-    } else if (stage == BridgeStage::COMBAT) {
+    } else if (stage == BridgeStage::COMBAT_INITIAL) {
         if (battle == nullptr ||
-            !is_expected_first_combat_decision(context, *battle)) {
+            !is_expected_initial_combat_decision(context, *battle)) {
             throw std::runtime_error("internal_error: expected first combat decision");
+        }
+    } else if (stage == BridgeStage::COMBAT_AFTER_STRIKE) {
+        if (battle == nullptr ||
+            !is_expected_post_strike_combat_decision(context, *battle)) {
+            throw std::runtime_error("internal_error: expected post-strike combat decision");
         }
     } else if (context.screenState != sts::ScreenState::EVENT_SCREEN ||
                context.curEvent != sts::Event::NEOW) {
@@ -832,7 +965,8 @@ py::object build_decision(
         case BridgeStage::MAP:
             state["screen"] = build_map_screen(context);
             break;
-        case BridgeStage::COMBAT:
+        case BridgeStage::COMBAT_INITIAL:
+        case BridgeStage::COMBAT_AFTER_STRIKE:
             state["screen"] = build_combat_screen(*battle);
             break;
     }
@@ -846,13 +980,17 @@ py::object build_decision(
             ? "combat_reward"
             : stage == BridgeStage::MAP
                     ? "map"
-                    : stage == BridgeStage::COMBAT ? "combat" : "event";
+                    : stage == BridgeStage::COMBAT_INITIAL ||
+                              stage == BridgeStage::COMBAT_AFTER_STRIKE
+                            ? "combat"
+                            : "event";
     decision["state"] = freeze(std::move(state));
     if (stage == BridgeStage::POTION_REWARDS) {
         decision["legal_actions"] = build_potion_reward_actions(context);
     } else if (stage == BridgeStage::MAP) {
         decision["legal_actions"] = build_map_actions(context);
-    } else if (stage == BridgeStage::COMBAT) {
+    } else if (stage == BridgeStage::COMBAT_INITIAL ||
+               stage == BridgeStage::COMBAT_AFTER_STRIKE) {
         decision["legal_actions"] = build_combat_actions(*battle);
     } else {
         decision["legal_actions"] = build_choose_actions(
@@ -901,13 +1039,49 @@ public:
             throw std::runtime_error("stale_action: step index does not match current decision");
         }
 
-        if (stage_ == BridgeStage::COMBAT) {
+        if (stage_ == BridgeStage::COMBAT_INITIAL ||
+            stage_ == BridgeStage::COMBAT_AFTER_STRIKE) {
             if (!is_combat_action(*battle_, action_id)) {
                 throw std::invalid_argument(
                         "unknown_action: action is not legal for current decision");
             }
-            throw std::runtime_error(
-                    "unsupported_phase: combat actions are not implemented");
+            if (stage_ != BridgeStage::COMBAT_INITIAL ||
+                action_id != "play:0:target:0") {
+                throw std::runtime_error(
+                        "unsupported_phase: only the reviewed first Strike is implemented");
+            }
+            if (!is_expected_initial_combat_decision(*context_, *battle_)) {
+                faulted_ = true;
+                throw std::runtime_error(
+                        "internal_error: reviewed Strike precondition failed");
+            }
+            try {
+                const sts::CardQueueItem item(
+                        battle_->cards.hand.at(0),
+                        0,
+                        battle_->player.energy);
+                battle_->addToBotCard(item);
+                battle_->setState(sts::InputState::EXECUTING_ACTIONS);
+                battle_->executeActions();
+                if (!is_expected_post_strike_combat_decision(
+                            *context_,
+                            *battle_)) {
+                    faulted_ = true;
+                    throw std::runtime_error(
+                            "no_state_advance: reviewed Strike reached an unexpected decision");
+                }
+                auto decision = build_decision(
+                        *context_,
+                        BridgeStage::COMBAT_AFTER_STRIKE,
+                        step_index_ + 1,
+                        battle_.get());
+                stage_ = BridgeStage::COMBAT_AFTER_STRIKE;
+                ++step_index_;
+                return decision;
+            } catch (...) {
+                faulted_ = true;
+                throw;
+            }
         }
 
         if (stage_ == BridgeStage::POTION_REWARDS) {
@@ -975,7 +1149,7 @@ public:
             }
             auto battle = std::make_unique<sts::BattleContext>();
             battle->init(*context_);
-            if (!is_expected_first_combat_decision(*context_, *battle)) {
+            if (!is_expected_initial_combat_decision(*context_, *battle)) {
                 faulted_ = true;
                 throw std::runtime_error(
                         "internal_error: first combat did not reach a reviewed decision");
@@ -983,11 +1157,11 @@ public:
             try {
                 auto decision = build_decision(
                         *context_,
-                        BridgeStage::COMBAT,
+                        BridgeStage::COMBAT_INITIAL,
                         step_index_ + 1,
                         battle.get());
                 battle_ = std::move(battle);
-                stage_ = BridgeStage::COMBAT;
+                stage_ = BridgeStage::COMBAT_INITIAL;
                 ++step_index_;
                 return decision;
             } catch (...) {

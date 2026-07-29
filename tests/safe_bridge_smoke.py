@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B3 map-to-combat smoke and privacy checks for game_ai_rl_sts_bridge."""
+"""B4 first-combat-action smoke and privacy checks for game_ai_rl_sts_bridge."""
 
 from __future__ import annotations
 
@@ -504,9 +504,93 @@ def main() -> None:
     assert session.current() == combat_decision
     expect_error("unknown_action", session.step, 7, "play:99")
     assert session.current() == combat_decision
-    for action_id in combat_action_ids:
+    for action_id in combat_action_ids[1:]:
         expect_error("unsupported_phase", session.step, 7, action_id)
         assert session.current() == combat_decision
+
+    post_strike_decision = session.step(7, "play:0:target:0")
+    assert post_strike_decision["step_index"] == 8
+    assert post_strike_decision["phase"] == "combat"
+    assert post_strike_decision["state"]["run"] == combat_decision["state"]["run"]
+    assert post_strike_decision["state"]["player"] == {
+        "hp": 80,
+        "max_hp": 80,
+        "gold": 99,
+        "keys": {"ruby": False, "emerald": False, "sapphire": False},
+        "energy": 2,
+        "block": 0,
+    }
+    assert post_strike_decision["state"]["map"] == combat_decision["state"]["map"]
+    assert post_strike_decision["state"]["potions"] == combat_potions
+
+    post_strike = post_strike_decision["state"]["screen"]
+    assert post_strike["encounter_id"] == "CULTIST"
+    assert post_strike["turn"] == 1
+    assert post_strike["player"] == {
+        "hp": 80,
+        "max_hp": 80,
+        "energy": 2,
+        "block": 0,
+    }
+    assert post_strike["monsters"] == (
+        {
+            "monster_index": 0,
+            "id": "CULTIST",
+            "hp": 45,
+            "max_hp": 51,
+            "block": 0,
+            "is_gone": False,
+            "half_dead": False,
+            "targetable": True,
+            "intent_id": "CULTIST_INCANTATION",
+            "base_damage": None,
+            "adjusted_damage": None,
+            "attack_count": None,
+        },
+    )
+    assert [card["id"] for card in post_strike["hand"]] == [
+        "STRIKE_RED",
+        "BASH",
+        "DEFEND_RED",
+        "DEFEND_RED",
+    ]
+    assert all(card["is_playable"] for card in post_strike["hand"])
+    assert post_strike["draw_pile"] == combat["draw_pile"]
+    assert [card["id"] for card in post_strike["discard_pile"]] == ["STRIKE_RED"]
+    assert post_strike["exhaust_pile"] == ()
+    assert (
+        len(post_strike["hand"])
+        + len(post_strike["draw_pile"])
+        + len(post_strike["discard_pile"])
+        == 10
+    )
+
+    post_strike_action_ids = [
+        action["action_id"] for action in post_strike_decision["legal_actions"]
+    ]
+    assert post_strike_action_ids == [
+        "play:0:target:0",
+        "play:1:target:0",
+        "play:2",
+        "play:3",
+        "end_turn",
+        "use_potion:0",
+        "discard_potion:0",
+        "use_potion:1",
+        "discard_potion:1",
+        "use_potion:2",
+        "discard_potion:2",
+    ]
+    assert len(post_strike_action_ids) == len(set(post_strike_action_ids))
+    assert_safe_tree(post_strike_decision)
+    assert session.current() == post_strike_decision
+    expect_error("stale_action", session.step, 7, "play:0:target:0")
+    assert session.current() == post_strike_decision
+    expect_error("unknown_action", session.step, 8, "play:99")
+    assert session.current() == post_strike_decision
+    for action_id in post_strike_action_ids:
+        expect_error("unsupported_phase", session.step, 8, action_id)
+        assert session.current() == post_strike_decision
 
     unsupported_seed = bridge.BridgeSession()
     unsupported_seed.reset("IRONCLAD", 0, 3)
@@ -522,18 +606,20 @@ def main() -> None:
     session.close()
     expect_error("closed_session", session.current)
     expect_error("closed_session", session.reset, "IRONCLAD", 0, 1)
-    expect_error("closed_session", session.step, 7, "end_turn")
+    expect_error("closed_session", session.step, 8, "end_turn")
 
     print(
         "safe bridge smoke passed:",
-        f"phase={combat_decision['phase']}",
-        f"actions={len(combat_decision['legal_actions'])}",
-        f"potions={sum(potion['id'] is not None for potion in combat_decision['state']['potions'])}",
-        f"encounter={combat['encounter_id']}",
-        f"turn={combat['turn']}",
-        f"hand={len(combat['hand'])}",
-        f"draw={len(combat['draw_pile'])}",
-        f"monster_hp={combat['monsters'][0]['hp']}",
+        f"phase={post_strike_decision['phase']}",
+        f"actions={len(post_strike_decision['legal_actions'])}",
+        f"potions={sum(potion['id'] is not None for potion in post_strike_decision['state']['potions'])}",
+        f"encounter={post_strike['encounter_id']}",
+        f"turn={post_strike['turn']}",
+        f"energy={post_strike['player']['energy']}",
+        f"hand={len(post_strike['hand'])}",
+        f"draw={len(post_strike['draw_pile'])}",
+        f"discard={len(post_strike['discard_pile'])}",
+        f"monster_hp={post_strike['monsters'][0]['hp']}",
     )
 
 
