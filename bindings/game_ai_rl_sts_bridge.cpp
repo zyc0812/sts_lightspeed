@@ -1,14 +1,20 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include <pybind11/pybind11.h>
 
+#include "combat/BattleContext.h"
 #include "constants/Cards.h"
 #include "constants/MonsterEncounters.h"
+#include "constants/MonsterIds.h"
+#include "constants/MonsterMoves.h"
 #include "constants/Potions.h"
 #include "constants/Relics.h"
 #include "constants/Rooms.h"
@@ -28,6 +34,7 @@ enum class BridgeStage {
     NEOW_OPTIONS,
     POTION_REWARDS,
     MAP,
+    COMBAT,
 };
 
 constexpr std::array<sts::Potion, 3> EXPECTED_NEOW_POTIONS = {
@@ -75,7 +82,9 @@ py::object build_run(const sts::GameContext &context) {
     return freeze(std::move(run));
 }
 
-py::object build_player(const sts::GameContext &context) {
+py::object build_player(
+        const sts::GameContext &context,
+        const sts::BattleContext *battle = nullptr) {
     py::dict keys;
     keys["ruby"] = context.redKey;
     keys["emerald"] = context.greenKey;
@@ -86,6 +95,12 @@ py::object build_player(const sts::GameContext &context) {
     player["max_hp"] = context.maxHp;
     player["gold"] = context.gold;
     player["keys"] = freeze(std::move(keys));
+    if (battle != nullptr) {
+        player["hp"] = battle->player.curHp;
+        player["max_hp"] = battle->player.maxHp;
+        player["energy"] = battle->player.energy;
+        player["block"] = battle->player.block;
+    }
     return freeze(std::move(player));
 }
 
@@ -111,10 +126,17 @@ py::tuple build_relics(const sts::GameContext &context) {
     return tuple_from(relics);
 }
 
-py::tuple build_potions(const sts::GameContext &context) {
+py::tuple build_potions(
+        const sts::GameContext &context,
+        const sts::BattleContext *battle = nullptr) {
     py::list potions;
-    for (int slot = 0; slot < context.potionCapacity; ++slot) {
-        const auto potion = context.potions.at(slot);
+    const int potion_capacity = battle == nullptr
+            ? context.potionCapacity
+            : battle->potionCapacity;
+    for (int slot = 0; slot < potion_capacity; ++slot) {
+        const auto potion = battle == nullptr
+                ? context.potions.at(slot)
+                : battle->potions.at(slot);
         const bool occupied = potion != sts::Potion::EMPTY_POTION_SLOT;
 
         py::dict item;
@@ -124,7 +146,9 @@ py::tuple build_potions(const sts::GameContext &context) {
         } else {
             item["id"] = py::none();
         }
-        item["can_use"] = occupied && potion_usable_outside_combat(potion);
+        item["can_use"] = occupied && (
+                battle != nullptr ||
+                potion_usable_outside_combat(potion));
         item["can_discard"] = occupied;
         item["requires_target"] = occupied && sts::potionRequiresTarget(potion);
         potions.append(freeze(std::move(item)));
@@ -172,7 +196,21 @@ py::object build_map(const sts::GameContext &context) {
     }
 
     py::dict map;
-    map["current_node"] = py::none();
+    if (context.curMapNodeX >= 0 && context.curMapNodeY >= 0) {
+        const auto &node = context.map->getNode(
+                context.curMapNodeX,
+                context.curMapNodeY);
+        if (!visible_map_node(node)) {
+            throw std::runtime_error("internal_error: current map node is not visible");
+        }
+        py::dict current_node;
+        current_node["x"] = context.curMapNodeX;
+        current_node["y"] = context.curMapNodeY;
+        current_node["room"] = sts::roomStrings[static_cast<int>(node.room)];
+        map["current_node"] = freeze(std::move(current_node));
+    } else {
+        map["current_node"] = py::none();
+    }
     map["visible_nodes"] = tuple_from(nodes);
     map["visible_edges"] = tuple_from(edges);
     return freeze(std::move(map));
@@ -417,6 +455,20 @@ bool is_expected_map_start(const sts::GameContext &context) {
            context.outcome == sts::GameOutcome::UNDECIDED;
 }
 
+int map_choice_x(const sts::GameContext &context, std::size_t choice_index) {
+    std::size_t current_index = 0;
+    for (int x = 0; x < 7; ++x) {
+        if (context.map->getNode(x, 0).edgeCount <= 0) {
+            continue;
+        }
+        if (current_index == choice_index) {
+            return x;
+        }
+        ++current_index;
+    }
+    return -1;
+}
+
 py::object build_map_screen(const sts::GameContext &context) {
     if (!is_expected_map_start(context)) {
         throw std::runtime_error("internal_error: expected map start");
@@ -474,10 +526,271 @@ bool is_map_action(const sts::GameContext &context, const std::string &action_id
            is_potion_inventory_action(context, action_id);
 }
 
+bool has_expected_reviewed_potions(const sts::GameContext &context) {
+    if (context.potionCount != static_cast<int>(EXPECTED_NEOW_POTIONS.size()) ||
+        context.potionCapacity != static_cast<int>(EXPECTED_NEOW_POTIONS.size())) {
+        return false;
+    }
+    for (std::size_t index = 0; index < EXPECTED_NEOW_POTIONS.size(); ++index) {
+        if (context.potions.at(index) != EXPECTED_NEOW_POTIONS.at(index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_expected_reviewed_map_route(const sts::GameContext &context) {
+    return is_expected_map_start(context) &&
+           context.act == 1 &&
+           context.floorNum == 0 &&
+           context.seed == 1 &&
+           has_expected_reviewed_potions(context) &&
+           map_choice_count(context) == 2 &&
+           map_choice_x(context, 0) == 1 &&
+           map_choice_x(context, 1) == 3 &&
+           context.map->getNode(1, 0).room == sts::Room::MONSTER &&
+           context.map->getNode(3, 0).room == sts::Room::MONSTER;
+}
+
+bool is_expected_first_combat_context(const sts::GameContext &context) {
+    return context.screenState == sts::ScreenState::BATTLE &&
+           context.outcome == sts::GameOutcome::UNDECIDED &&
+           context.act == 1 &&
+           context.floorNum == 1 &&
+           context.curMapNodeX == 1 &&
+           context.curMapNodeY == 0 &&
+           context.curRoom == sts::Room::MONSTER &&
+           context.info.encounter == sts::MonsterEncounter::CULTIST &&
+           has_expected_reviewed_potions(context);
+}
+
+bool is_expected_first_combat_decision(
+        const sts::GameContext &context,
+        const sts::BattleContext &battle) {
+    return is_expected_first_combat_context(context) &&
+           battle.floorNum == context.floorNum &&
+           battle.encounter == sts::MonsterEncounter::CULTIST &&
+           battle.outcome == sts::Outcome::UNDECIDED &&
+           battle.inputState == sts::InputState::PLAYER_NORMAL &&
+           battle.getMonsterTurnNumber() == 1 &&
+           battle.player.curHp == context.curHp &&
+           battle.player.maxHp == context.maxHp &&
+           battle.player.energy == 3 &&
+           battle.player.block == 0 &&
+           battle.potionCount == context.potionCount &&
+           battle.potionCapacity == context.potionCapacity &&
+           battle.cards.cardsInHand == 5 &&
+           battle.monsters.monsterCount == 1 &&
+           battle.monsters.arr.at(0).id == sts::MonsterId::CULTIST &&
+           battle.monsters.arr.at(0).isTargetable();
+}
+
+py::object build_combat_card(
+        const sts::CardInstance &card,
+        const sts::BattleContext *battle = nullptr) {
+    py::dict item;
+    item["id"] = sts::getCardEnumName(card.id);
+    item["upgraded"] = card.isUpgraded();
+    item["upgrade_count"] = card.getUpgradeCount();
+    item["cost"] = card.costForTurn;
+    item["has_target"] = card.requiresTarget();
+    if (battle != nullptr) {
+        item["is_playable"] = card.canUseOnAnyTarget(*battle);
+    }
+    return freeze(std::move(item));
+}
+
+py::tuple build_hand(const sts::BattleContext &battle) {
+    py::list hand;
+    for (int index = 0; index < battle.cards.cardsInHand; ++index) {
+        hand.append(build_combat_card(battle.cards.hand.at(index), &battle));
+    }
+    return tuple_from(hand);
+}
+
+template<typename Container>
+py::tuple build_card_pile(const Container &pile, bool sort_hidden_order) {
+    std::vector<const sts::CardInstance *> cards;
+    cards.reserve(pile.size());
+    for (const auto &card : pile) {
+        cards.push_back(&card);
+    }
+    if (sort_hidden_order) {
+        std::sort(cards.begin(), cards.end(), [](const auto *left, const auto *right) {
+            return std::tie(
+                           left->id,
+                           left->upgraded,
+                           left->costForTurn,
+                           left->cost) <
+                   std::tie(
+                           right->id,
+                           right->upgraded,
+                           right->costForTurn,
+                           right->cost);
+        });
+    }
+
+    py::list items;
+    for (const auto *card : cards) {
+        items.append(build_combat_card(*card));
+    }
+    return tuple_from(items);
+}
+
+py::object build_combat_screen(const sts::BattleContext &battle) {
+    py::dict player;
+    player["hp"] = battle.player.curHp;
+    player["max_hp"] = battle.player.maxHp;
+    player["energy"] = battle.player.energy;
+    player["block"] = battle.player.block;
+
+    py::list monsters;
+    for (int index = 0; index < battle.monsters.monsterCount; ++index) {
+        const auto &monster = battle.monsters.arr.at(index);
+        const auto damage = monster.getMoveBaseDamage(battle);
+        py::dict item;
+        item["monster_index"] = index;
+        item["id"] = sts::monsterIdStrings[static_cast<int>(monster.id)];
+        item["hp"] = monster.curHp;
+        item["max_hp"] = monster.maxHp;
+        item["block"] = monster.block;
+        item["is_gone"] = monster.isDeadOrEscaped();
+        item["half_dead"] = monster.isHalfDead();
+        item["targetable"] = monster.isTargetable();
+        item["intent_id"] = sts::monsterMoveStrings[
+                static_cast<int>(monster.moveHistory[0])];
+        if (monster.isAttacking()) {
+            item["base_damage"] = damage.damage;
+            item["adjusted_damage"] = monster.calculateDamageToPlayer(
+                    battle,
+                    damage.damage);
+            item["attack_count"] = damage.attackCount;
+        } else {
+            item["base_damage"] = py::none();
+            item["adjusted_damage"] = py::none();
+            item["attack_count"] = py::none();
+        }
+        monsters.append(freeze(std::move(item)));
+    }
+
+    py::dict screen;
+    screen["encounter_id"] = sts::monsterEncounterEnumNames[
+            static_cast<int>(battle.encounter)];
+    screen["turn"] = battle.getMonsterTurnNumber();
+    screen["player"] = freeze(std::move(player));
+    screen["monsters"] = tuple_from(monsters);
+    screen["hand"] = build_hand(battle);
+    screen["draw_pile"] = build_card_pile(battle.cards.drawPile, true);
+    screen["discard_pile"] = build_card_pile(battle.cards.discardPile, false);
+    screen["exhaust_pile"] = build_card_pile(battle.cards.exhaustPile, false);
+    return freeze(std::move(screen));
+}
+
+void append_combat_card_actions(
+        py::list &actions,
+        const sts::BattleContext &battle) {
+    for (int card_index = 0; card_index < battle.cards.cardsInHand; ++card_index) {
+        const auto &card = battle.cards.hand.at(card_index);
+        if (card.requiresTarget()) {
+            for (int target_index = 0;
+                 target_index < battle.monsters.monsterCount;
+                 ++target_index) {
+                if (!card.canUse(battle, target_index, false)) {
+                    continue;
+                }
+                py::dict arguments;
+                arguments["card_index"] = card_index;
+                arguments["target_index"] = target_index;
+                append_simple_action(
+                        actions,
+                        "play:" + std::to_string(card_index) +
+                                ":target:" + std::to_string(target_index),
+                        "play_card",
+                        std::move(arguments));
+            }
+        } else if (card.canUse(battle, 0, false)) {
+            py::dict arguments;
+            arguments["card_index"] = card_index;
+            append_simple_action(
+                    actions,
+                    "play:" + std::to_string(card_index),
+                    "play_card",
+                    std::move(arguments));
+        }
+    }
+}
+
+void append_combat_potion_actions(
+        py::list &actions,
+        const sts::BattleContext &battle) {
+    for (int slot = 0; slot < battle.potionCapacity; ++slot) {
+        const auto potion = battle.potions.at(slot);
+        if (potion == sts::Potion::EMPTY_POTION_SLOT) {
+            continue;
+        }
+        if (sts::potionRequiresTarget(potion)) {
+            for (int target_index = 0;
+                 target_index < battle.monsters.monsterCount;
+                 ++target_index) {
+                if (!battle.monsters.arr.at(target_index).isTargetable()) {
+                    continue;
+                }
+                py::dict arguments;
+                arguments["potion_index"] = slot;
+                arguments["target_index"] = target_index;
+                append_simple_action(
+                        actions,
+                        "use_potion:" + std::to_string(slot) +
+                                ":target:" + std::to_string(target_index),
+                        "use_potion",
+                        std::move(arguments));
+            }
+        } else {
+            py::dict arguments;
+            arguments["potion_index"] = slot;
+            append_simple_action(
+                    actions,
+                    "use_potion:" + std::to_string(slot),
+                    "use_potion",
+                    std::move(arguments));
+        }
+        py::dict arguments;
+        arguments["potion_index"] = slot;
+        append_simple_action(
+                actions,
+                "discard_potion:" + std::to_string(slot),
+                "discard_potion",
+                std::move(arguments));
+    }
+}
+
+py::tuple build_combat_actions(const sts::BattleContext &battle) {
+    py::list actions;
+    append_combat_card_actions(actions, battle);
+    if (battle.inputState == sts::InputState::PLAYER_NORMAL) {
+        append_simple_action(actions, "end_turn", "end_turn");
+        append_combat_potion_actions(actions, battle);
+    }
+    return tuple_from(actions);
+}
+
+bool is_combat_action(
+        const sts::BattleContext &battle,
+        const std::string &action_id) {
+    const auto actions = build_combat_actions(battle);
+    for (const auto &item : actions) {
+        if (py::cast<std::string>(item.attr("__getitem__")("action_id")) == action_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 py::object build_decision(
         const sts::GameContext &context,
         BridgeStage stage,
-        std::uint64_t step_index) {
+        std::uint64_t step_index,
+        const sts::BattleContext *battle = nullptr) {
     if (context.cc != sts::CharacterClass::IRONCLAD || context.ascension != 0) {
         throw std::runtime_error("internal_error: unsupported run configuration");
     }
@@ -489,6 +802,11 @@ py::object build_decision(
         if (!is_expected_map_start(context)) {
             throw std::runtime_error("internal_error: expected map start");
         }
+    } else if (stage == BridgeStage::COMBAT) {
+        if (battle == nullptr ||
+            !is_expected_first_combat_decision(context, *battle)) {
+            throw std::runtime_error("internal_error: expected first combat decision");
+        }
     } else if (context.screenState != sts::ScreenState::EVENT_SCREEN ||
                context.curEvent != sts::Event::NEOW) {
         throw std::runtime_error("internal_error: expected Neow event");
@@ -496,10 +814,10 @@ py::object build_decision(
 
     py::dict state;
     state["run"] = build_run(context);
-    state["player"] = build_player(context);
+    state["player"] = build_player(context, battle);
     state["deck"] = build_deck(context);
     state["relics"] = build_relics(context);
-    state["potions"] = build_potions(context);
+    state["potions"] = build_potions(context, battle);
     state["map"] = build_map(context);
     switch (stage) {
         case BridgeStage::INTRO:
@@ -514,6 +832,9 @@ py::object build_decision(
         case BridgeStage::MAP:
             state["screen"] = build_map_screen(context);
             break;
+        case BridgeStage::COMBAT:
+            state["screen"] = build_combat_screen(*battle);
+            break;
     }
 
     py::dict decision;
@@ -523,12 +844,16 @@ py::object build_decision(
     decision["step_index"] = step_index;
     decision["phase"] = stage == BridgeStage::POTION_REWARDS
             ? "combat_reward"
-            : stage == BridgeStage::MAP ? "map" : "event";
+            : stage == BridgeStage::MAP
+                    ? "map"
+                    : stage == BridgeStage::COMBAT ? "combat" : "event";
     decision["state"] = freeze(std::move(state));
     if (stage == BridgeStage::POTION_REWARDS) {
         decision["legal_actions"] = build_potion_reward_actions(context);
     } else if (stage == BridgeStage::MAP) {
         decision["legal_actions"] = build_map_actions(context);
+    } else if (stage == BridgeStage::COMBAT) {
+        decision["legal_actions"] = build_combat_actions(*battle);
     } else {
         decision["legal_actions"] = build_choose_actions(
                 stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
@@ -564,7 +889,7 @@ public:
         if (!context_) {
             throw std::runtime_error("session_not_reset");
         }
-        return build_decision(*context_, stage_, step_index_);
+        return build_decision(*context_, stage_, step_index_, battle_.get());
     }
 
     py::object step(std::uint64_t expected_step_index, const std::string &action_id) {
@@ -574,6 +899,15 @@ public:
         }
         if (expected_step_index != step_index_) {
             throw std::runtime_error("stale_action: step index does not match current decision");
+        }
+
+        if (stage_ == BridgeStage::COMBAT) {
+            if (!is_combat_action(*battle_, action_id)) {
+                throw std::invalid_argument(
+                        "unknown_action: action is not legal for current decision");
+            }
+            throw std::runtime_error(
+                    "unsupported_phase: combat actions are not implemented");
         }
 
         if (stage_ == BridgeStage::POTION_REWARDS) {
@@ -628,8 +962,38 @@ public:
                 throw std::invalid_argument(
                         "unknown_action: action is not legal for current decision");
             }
-            throw std::runtime_error(
-                    "unsupported_phase: map actions are not implemented");
+            if (action_id != "choose:0" ||
+                !is_expected_reviewed_map_route(*context_)) {
+                throw std::runtime_error(
+                        "unsupported_phase: only the reviewed first map route is implemented");
+            }
+            context_->transitionToMapNode(1);
+            if (!is_expected_first_combat_context(*context_)) {
+                faulted_ = true;
+                throw std::runtime_error(
+                        "internal_error: reviewed map route did not reach first combat");
+            }
+            auto battle = std::make_unique<sts::BattleContext>();
+            battle->init(*context_);
+            if (!is_expected_first_combat_decision(*context_, *battle)) {
+                faulted_ = true;
+                throw std::runtime_error(
+                        "internal_error: first combat did not reach a reviewed decision");
+            }
+            try {
+                auto decision = build_decision(
+                        *context_,
+                        BridgeStage::COMBAT,
+                        step_index_ + 1,
+                        battle.get());
+                battle_ = std::move(battle);
+                stage_ = BridgeStage::COMBAT;
+                ++step_index_;
+                return decision;
+            } catch (...) {
+                faulted_ = true;
+                throw;
+            }
         }
 
         const std::size_t action_count = stage_ == BridgeStage::INTRO
@@ -663,6 +1027,7 @@ public:
     }
 
     void close() {
+        battle_.reset();
         context_.reset();
         closed_ = true;
     }
@@ -694,6 +1059,7 @@ private:
     }
 
     std::unique_ptr<sts::GameContext> context_;
+    std::unique_ptr<sts::BattleContext> battle_;
     BridgeStage stage_ = BridgeStage::INTRO;
     std::uint64_t step_index_ = 0;
     bool faulted_ = false;

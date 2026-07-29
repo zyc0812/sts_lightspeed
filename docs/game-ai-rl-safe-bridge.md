@@ -3,7 +3,7 @@
 This fork contains an isolated Python extension for the `game-ai-rl` simulator
 evaluation. It is not a replacement for the original `slaythespire` binding.
 
-## B3 reward-lifecycle scope
+## B3 map-to-combat scope
 
 The `game_ai_rl_sts_bridge` module exports only `BridgeSession`. The first
 implementation supports:
@@ -15,14 +15,21 @@ implementation supports:
 - idempotent `close()`;
 - an immutable, visible-only opening decision with one synthetic Neow intro
   action matching the live backend's first decision;
-- a second immutable decision containing four structured Neow options.
+- a second immutable decision containing four structured Neow options;
 - execution of the fixed-seed `THREE_SMALL_POTIONS:NONE` option only;
 - an immutable `combat_reward` decision containing three structured potion
   rewards plus their current `choose` actions and `proceed`;
 - guarded, index-zero claiming of all three reviewed potion rewards, including
   reward reindexing, visible potion slots, and cross-screen potion actions;
 - guarded `proceed` after all reviewed rewards are collected, producing an
-  immutable `map` decision with the two reachable first-floor nodes.
+  immutable `map` decision with the two reachable first-floor nodes;
+- execution of only the reviewed fixed-seed `choose:0` map action, which maps
+  to the x=1 monster node;
+- exact validation of the floor, room, encounter, potion inventory, and
+  private `BattleContext` before returning a combat decision;
+- a visible-only first-turn combat snapshot containing the player, Cultist,
+  hand, canonicalized draw-pile contents, empty discard/exhaust piles, and 12
+  structured legal actions.
 
 The returned decision uses these versions:
 
@@ -37,9 +44,17 @@ RNGs, draw order, action queues, agents, search outputs, internal action bits,
 or direct state mutation helpers.
 
 `result()` remains intentionally absent. Other Neow choices, nonzero current
-reward indices, potion use/discard, and map actions deliberately return
-`unsupported_phase`. The bridge does not execute a choice until that exact next
-screen has a reviewed serializer.
+reward indices, potion use/discard, the second map route, map return, and every
+combat action deliberately return `unsupported_phase`. The private
+`BattleContext` is owned by `BridgeSession` and is never exposed to Python.
+The bridge does not execute a choice until that exact next screen has a
+reviewed serializer.
+
+The safe target still does not link `src/sim` or any search implementation.
+The core card manager's assertion-only search-stack logging dependency was
+removed while retaining its assertions and local battle-state diagnostics.
+Five core translation units now include the standard `<algorithm>` header they
+directly require; this is needed by GCC 15 and does not change game rules.
 
 ## Build and smoke test
 
@@ -47,17 +62,20 @@ Configure against Python 3.12 with pybind11's modern FindPython mode, build the
 safe target, and run its dedicated smoke target:
 
 ```bash
-cmake -S . -B /tmp/sts-lightspeed-bridge-b3-lifecycle-build \
+cmake -S . -B /tmp/sts-lightspeed-bridge-b3-map-combat-build \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DPYBIND11_FINDPYTHON=ON \
-  -DPython_EXECUTABLE=/home/zyc59/projects/slaythespiremodel/game-ai-rl/.venv/bin/python \
+  -DPython_EXECUTABLE=/path/to/game-ai-rl/.venv/bin/python \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/sts-lightspeed-bridge-b3-lifecycle-build \
+cmake --build /tmp/sts-lightspeed-bridge-b3-map-combat-build \
   --target game-ai-rl-safe-bridge-smoke --parallel 4
 ```
 
 The smoke test checks the fixed-seed opening, four-option, three-potion reward,
-reward reindexing, filled potion slots, cross-screen actions, and map summaries;
-recursive immutability; stale/unknown/repeated/unsupported action rejection;
+reward reindexing, filled potion slots, cross-screen actions, map summaries,
+the reviewed x=1 route, first-floor Cultist context, canonical draw pile, and
+the complete 12-action first-combat boundary. It also checks recursive
+immutability; stale, unknown, repeated, and unsupported action rejection;
 failure atomicity; module and session `dir()` surfaces; lifecycle errors; and
-dynamic symbols. It stops before selecting a map node and does not read save
-files or invoke an upstream agent.
+dynamic symbols. It stops before executing any combat action and does not read
+save files or invoke an upstream agent.
