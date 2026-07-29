@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B3 reward-entry smoke and privacy checks for game_ai_rl_sts_bridge."""
+"""B3 reward-lifecycle smoke and privacy checks for game_ai_rl_sts_bridge."""
 
 from __future__ import annotations
 
@@ -305,10 +305,101 @@ def main() -> None:
     assert session.current() == reward_decision
     expect_error("unknown_action", session.step, 2, "choose:99")
     assert session.current() == reward_decision
-    expect_error("unsupported_phase", session.step, 2, "choose:0")
+    expect_error("unsupported_phase", session.step, 2, "choose:1")
     assert session.current() == reward_decision
-    expect_error("unsupported_phase", session.step, 2, "proceed")
+    expect_error("invalid_action", session.step, 2, "proceed")
     assert session.current() == reward_decision
+
+    first_claim = session.step(2, "choose:0")
+    assert first_claim["step_index"] == 3
+    assert [potion["id"] for potion in first_claim["state"]["potions"]] == [
+        "Heart Of Iron",
+        None,
+        None,
+    ]
+    assert [
+        reward["potion_id"]
+        for reward in first_claim["state"]["screen"]["rewards"]
+    ] == ["Fruit Juice", "ElixirPotion"]
+    assert [action["action_id"] for action in first_claim["legal_actions"]] == [
+        "discard_potion:0",
+        "choose:0",
+        "choose:1",
+        "proceed",
+    ]
+    assert_safe_tree(first_claim)
+    expect_error("stale_action", session.step, 2, "choose:0")
+    assert session.current() == first_claim
+
+    second_claim = session.step(3, "choose:0")
+    assert second_claim["step_index"] == 4
+    assert [potion["id"] for potion in second_claim["state"]["potions"]] == [
+        "Heart Of Iron",
+        "Fruit Juice",
+        None,
+    ]
+    assert [
+        reward["potion_id"]
+        for reward in second_claim["state"]["screen"]["rewards"]
+    ] == ["ElixirPotion"]
+    assert [action["action_id"] for action in second_claim["legal_actions"]] == [
+        "discard_potion:0",
+        "use_potion:1",
+        "discard_potion:1",
+        "choose:0",
+        "proceed",
+    ]
+    assert_safe_tree(second_claim)
+
+    third_claim = session.step(4, "choose:0")
+    assert third_claim["step_index"] == 5
+    assert [potion["id"] for potion in third_claim["state"]["potions"]] == [
+        "Heart Of Iron",
+        "Fruit Juice",
+        "Elixir Potion",
+    ]
+    assert third_claim["state"]["screen"]["rewards"] == ()
+    assert [action["action_id"] for action in third_claim["legal_actions"]] == [
+        "discard_potion:0",
+        "use_potion:1",
+        "discard_potion:1",
+        "discard_potion:2",
+        "proceed",
+    ]
+    assert_safe_tree(third_claim)
+    expect_error("unknown_action", session.step, 5, "choose:0")
+    assert session.current() == third_claim
+    expect_error("unsupported_phase", session.step, 5, "use_potion:1")
+    assert session.current() == third_claim
+
+    map_decision = session.step(5, "proceed")
+    assert map_decision["step_index"] == 6
+    assert map_decision["phase"] == "map"
+    assert map_decision["state"]["map"]["current_node"] is None
+    assert map_decision["state"]["screen"] == {
+        "options": (
+            {"choice_index": 0, "x": 1, "y": 0, "room": "MONSTER"},
+            {"choice_index": 1, "x": 3, "y": 0, "room": "MONSTER"},
+        ),
+    }
+    assert [action["action_id"] for action in map_decision["legal_actions"]] == [
+        "discard_potion:0",
+        "use_potion:1",
+        "discard_potion:1",
+        "discard_potion:2",
+        "choose:0",
+        "choose:1",
+        "return",
+    ]
+    assert_safe_tree(map_decision)
+    expect_error("stale_action", session.step, 5, "proceed")
+    assert session.current() == map_decision
+    expect_error("unknown_action", session.step, 6, "choose:99")
+    assert session.current() == map_decision
+    expect_error("unsupported_phase", session.step, 6, "choose:0")
+    assert session.current() == map_decision
+    expect_error("unsupported_phase", session.step, 6, "return")
+    assert session.current() == map_decision
 
     unsupported_seed = bridge.BridgeSession()
     unsupported_seed.reset("IRONCLAD", 0, 3)
@@ -324,13 +415,14 @@ def main() -> None:
     session.close()
     expect_error("closed_session", session.current)
     expect_error("closed_session", session.reset, "IRONCLAD", 0, 1)
-    expect_error("closed_session", session.step, 2, "choose:0")
+    expect_error("closed_session", session.step, 6, "choose:0")
 
     print(
         "safe bridge smoke passed:",
-        f"phase={reward_decision['phase']}",
-        f"actions={len(reward_decision['legal_actions'])}",
-        f"rewards={len(reward_state['screen']['rewards'])}",
+        f"phase={map_decision['phase']}",
+        f"actions={len(map_decision['legal_actions'])}",
+        f"potions={sum(potion['id'] is not None for potion in map_decision['state']['potions'])}",
+        f"map_choices={len(map_decision['state']['screen']['options'])}",
         f"deck={len(state['deck'])}",
         f"map_nodes={len(state['map']['visible_nodes'])}",
     )

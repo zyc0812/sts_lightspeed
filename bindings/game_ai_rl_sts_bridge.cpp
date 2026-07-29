@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -26,6 +27,13 @@ enum class BridgeStage {
     INTRO,
     NEOW_OPTIONS,
     POTION_REWARDS,
+    MAP,
+};
+
+constexpr std::array<sts::Potion, 3> EXPECTED_NEOW_POTIONS = {
+        sts::Potion::HEART_OF_IRON,
+        sts::Potion::FRUIT_JUICE,
+        sts::Potion::ELIXIR_POTION,
 };
 
 py::object freeze(py::dict value) {
@@ -49,6 +57,12 @@ const char *potion_id(sts::Potion potion) {
         throw std::runtime_error("internal_error: invalid potion reward");
     }
     return sts::potionIds[static_cast<int>(potion)];
+}
+
+bool potion_usable_outside_combat(sts::Potion potion) {
+    return potion == sts::Potion::BLOOD_POTION ||
+           potion == sts::Potion::ENTROPIC_BREW ||
+           potion == sts::Potion::FRUIT_JUICE;
 }
 
 py::object build_run(const sts::GameContext &context) {
@@ -110,7 +124,7 @@ py::tuple build_potions(const sts::GameContext &context) {
         } else {
             item["id"] = py::none();
         }
-        item["can_use"] = false;
+        item["can_use"] = occupied && potion_usable_outside_combat(potion);
         item["can_discard"] = occupied;
         item["requires_target"] = occupied && sts::potionRequiresTarget(potion);
         potions.append(freeze(std::move(item)));
@@ -268,10 +282,14 @@ bool is_choose_action(const std::string &action_id, std::size_t count) {
     return false;
 }
 
-bool is_expected_three_potion_reward(const sts::GameContext &context) {
+bool is_expected_potion_reward_lifecycle(const sts::GameContext &context) {
     const auto &rewards = context.info.rewardsContainer;
     if (context.screenState != sts::ScreenState::REWARDS ||
-        rewards.potionCount != 3 ||
+        context.potionCount < 0 ||
+        context.potionCount > static_cast<int>(EXPECTED_NEOW_POTIONS.size()) ||
+        rewards.potionCount < 0 ||
+        context.potionCount + rewards.potionCount !=
+                static_cast<int>(EXPECTED_NEOW_POTIONS.size()) ||
         rewards.goldRewardCount != 0 ||
         rewards.cardRewardCount != 0 ||
         rewards.relicCount != 0 ||
@@ -279,9 +297,17 @@ bool is_expected_three_potion_reward(const sts::GameContext &context) {
         rewards.sapphireKey) {
         return false;
     }
+    for (int index = 0; index < context.potionCapacity; ++index) {
+        const auto expected = index < context.potionCount
+                ? EXPECTED_NEOW_POTIONS.at(index)
+                : sts::Potion::EMPTY_POTION_SLOT;
+        if (context.potions.at(index) != expected) {
+            return false;
+        }
+    }
     for (int index = 0; index < rewards.potionCount; ++index) {
-        if (rewards.potions.at(index) == sts::Potion::INVALID ||
-            rewards.potions.at(index) == sts::Potion::EMPTY_POTION_SLOT) {
+        if (rewards.potions.at(index) !=
+                EXPECTED_NEOW_POTIONS.at(context.potionCount + index)) {
             return false;
         }
     }
@@ -289,8 +315,8 @@ bool is_expected_three_potion_reward(const sts::GameContext &context) {
 }
 
 py::object build_potion_reward_screen(const sts::GameContext &context) {
-    if (!is_expected_three_potion_reward(context)) {
-        throw std::runtime_error("internal_error: unexpected three-potion reward state");
+    if (!is_expected_potion_reward_lifecycle(context)) {
+        throw std::runtime_error("internal_error: unexpected potion reward lifecycle state");
     }
 
     py::list rewards;
@@ -310,29 +336,142 @@ py::object build_potion_reward_screen(const sts::GameContext &context) {
     return freeze(std::move(screen));
 }
 
+void append_simple_action(
+        py::list &actions,
+        const std::string &action_id,
+        const std::string &kind,
+        py::dict arguments = py::dict()) {
+    py::dict action;
+    action["action_id"] = action_id;
+    action["kind"] = kind;
+    action["arguments"] = freeze(std::move(arguments));
+    actions.append(freeze(std::move(action)));
+}
+
+void append_potion_actions(py::list &actions, const sts::GameContext &context) {
+    for (int slot = 0; slot < context.potionCapacity; ++slot) {
+        const auto potion = context.potions.at(slot);
+        if (potion == sts::Potion::EMPTY_POTION_SLOT) {
+            continue;
+        }
+        if (potion_usable_outside_combat(potion)) {
+            py::dict arguments;
+            arguments["potion_index"] = slot;
+            append_simple_action(
+                    actions,
+                    "use_potion:" + std::to_string(slot),
+                    "use_potion",
+                    std::move(arguments));
+        }
+        py::dict arguments;
+        arguments["potion_index"] = slot;
+        append_simple_action(
+                actions,
+                "discard_potion:" + std::to_string(slot),
+                "discard_potion",
+                std::move(arguments));
+    }
+}
+
 py::tuple build_potion_reward_actions(const sts::GameContext &context) {
     py::list actions;
+    append_potion_actions(actions, context);
     for (int index = 0; index < context.info.rewardsContainer.potionCount; ++index) {
         py::dict arguments;
         arguments["choice_index"] = index;
-
-        py::dict action;
-        action["action_id"] = "choose:" + std::to_string(index);
-        action["kind"] = "choose";
-        action["arguments"] = freeze(std::move(arguments));
-        actions.append(freeze(std::move(action)));
+        append_simple_action(
+                actions,
+                "choose:" + std::to_string(index),
+                "choose",
+                std::move(arguments));
     }
-
-    py::dict proceed;
-    proceed["action_id"] = "proceed";
-    proceed["kind"] = "proceed";
-    proceed["arguments"] = freeze(py::dict());
-    actions.append(freeze(std::move(proceed)));
+    append_simple_action(actions, "proceed", "proceed");
     return tuple_from(actions);
 }
 
-bool is_potion_reward_action(const std::string &action_id, std::size_t count) {
-    return action_id == "proceed" || is_choose_action(action_id, count);
+bool is_potion_inventory_action(const sts::GameContext &context, const std::string &action_id) {
+    for (int slot = 0; slot < context.potionCapacity; ++slot) {
+        const auto potion = context.potions.at(slot);
+        if (potion == sts::Potion::EMPTY_POTION_SLOT) {
+            continue;
+        }
+        if (action_id == "discard_potion:" + std::to_string(slot) ||
+            (potion_usable_outside_combat(potion) &&
+             action_id == "use_potion:" + std::to_string(slot))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_potion_reward_action(const sts::GameContext &context, const std::string &action_id) {
+    return action_id == "proceed" ||
+           is_choose_action(action_id, context.info.rewardsContainer.potionCount) ||
+           is_potion_inventory_action(context, action_id);
+}
+
+bool is_expected_map_start(const sts::GameContext &context) {
+    return context.screenState == sts::ScreenState::MAP_SCREEN &&
+           context.curMapNodeX == -1 &&
+           context.curMapNodeY == -1 &&
+           context.outcome == sts::GameOutcome::UNDECIDED;
+}
+
+py::object build_map_screen(const sts::GameContext &context) {
+    if (!is_expected_map_start(context)) {
+        throw std::runtime_error("internal_error: expected map start");
+    }
+
+    py::list options;
+    int choice_index = 0;
+    for (int x = 0; x < 7; ++x) {
+        const auto &node = context.map->getNode(x, 0);
+        if (node.edgeCount <= 0) {
+            continue;
+        }
+        py::dict option;
+        option["choice_index"] = choice_index++;
+        option["x"] = x;
+        option["y"] = 0;
+        option["room"] = sts::roomStrings[static_cast<int>(node.room)];
+        options.append(freeze(std::move(option)));
+    }
+
+    py::dict screen;
+    screen["options"] = tuple_from(options);
+    return freeze(std::move(screen));
+}
+
+std::size_t map_choice_count(const sts::GameContext &context) {
+    std::size_t count = 0;
+    for (int x = 0; x < 7; ++x) {
+        if (context.map->getNode(x, 0).edgeCount > 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+py::tuple build_map_actions(const sts::GameContext &context) {
+    py::list actions;
+    append_potion_actions(actions, context);
+    for (std::size_t index = 0; index < map_choice_count(context); ++index) {
+        py::dict arguments;
+        arguments["choice_index"] = index;
+        append_simple_action(
+                actions,
+                "choose:" + std::to_string(index),
+                "choose",
+                std::move(arguments));
+    }
+    append_simple_action(actions, "return", "return");
+    return tuple_from(actions);
+}
+
+bool is_map_action(const sts::GameContext &context, const std::string &action_id) {
+    return action_id == "return" ||
+           is_choose_action(action_id, map_choice_count(context)) ||
+           is_potion_inventory_action(context, action_id);
 }
 
 py::object build_decision(
@@ -343,8 +482,12 @@ py::object build_decision(
         throw std::runtime_error("internal_error: unsupported run configuration");
     }
     if (stage == BridgeStage::POTION_REWARDS) {
-        if (!is_expected_three_potion_reward(context)) {
-            throw std::runtime_error("internal_error: expected three-potion reward screen");
+        if (!is_expected_potion_reward_lifecycle(context)) {
+            throw std::runtime_error("internal_error: unexpected potion reward lifecycle state");
+        }
+    } else if (stage == BridgeStage::MAP) {
+        if (!is_expected_map_start(context)) {
+            throw std::runtime_error("internal_error: expected map start");
         }
     } else if (context.screenState != sts::ScreenState::EVENT_SCREEN ||
                context.curEvent != sts::Event::NEOW) {
@@ -368,6 +511,9 @@ py::object build_decision(
         case BridgeStage::POTION_REWARDS:
             state["screen"] = build_potion_reward_screen(context);
             break;
+        case BridgeStage::MAP:
+            state["screen"] = build_map_screen(context);
+            break;
     }
 
     py::dict decision;
@@ -377,12 +523,16 @@ py::object build_decision(
     decision["step_index"] = step_index;
     decision["phase"] = stage == BridgeStage::POTION_REWARDS
             ? "combat_reward"
-            : "event";
+            : stage == BridgeStage::MAP ? "map" : "event";
     decision["state"] = freeze(std::move(state));
-    decision["legal_actions"] = stage == BridgeStage::POTION_REWARDS
-            ? build_potion_reward_actions(context)
-            : build_choose_actions(
-                    stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
+    if (stage == BridgeStage::POTION_REWARDS) {
+        decision["legal_actions"] = build_potion_reward_actions(context);
+    } else if (stage == BridgeStage::MAP) {
+        decision["legal_actions"] = build_map_actions(context);
+    } else {
+        decision["legal_actions"] = build_choose_actions(
+                stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
+    }
     return freeze(std::move(decision));
 }
 
@@ -427,14 +577,59 @@ public:
         }
 
         if (stage_ == BridgeStage::POTION_REWARDS) {
-            if (!is_potion_reward_action(
-                    action_id,
-                    context_->info.rewardsContainer.potionCount)) {
+            if (!is_potion_reward_action(*context_, action_id)) {
+                throw std::invalid_argument(
+                        "unknown_action: action is not legal for current decision");
+            }
+            if (is_potion_inventory_action(*context_, action_id)) {
+                throw std::runtime_error(
+                        "unsupported_phase: potion inventory actions are not implemented");
+            }
+            if (action_id == "proceed") {
+                if (context_->info.rewardsContainer.potionCount != 0 ||
+                    context_->potionCount !=
+                            static_cast<int>(EXPECTED_NEOW_POTIONS.size())) {
+                    throw std::invalid_argument(
+                            "invalid_action: collect all reviewed potion rewards before proceeding");
+                }
+                context_->regainControl();
+                if (!is_expected_map_start(*context_)) {
+                    faulted_ = true;
+                    throw std::runtime_error(
+                            "internal_error: reward completion did not reach map start");
+                }
+                return finish_mutating_step(BridgeStage::MAP);
+            }
+            if (action_id != "choose:0") {
+                throw std::runtime_error(
+                        "unsupported_phase: only the reviewed current reward index is implemented");
+            }
+
+            auto &rewards = context_->info.rewardsContainer;
+            const auto potion = rewards.potions.at(0);
+            const int previous_potion_count = context_->potionCount;
+            context_->obtainPotion(potion);
+            if (context_->potionCount != previous_potion_count + 1) {
+                faulted_ = true;
+                throw std::runtime_error(
+                        "internal_error: reviewed potion reward was not obtained");
+            }
+            rewards.removePotionReward(0);
+            if (!is_expected_potion_reward_lifecycle(*context_)) {
+                faulted_ = true;
+                throw std::runtime_error(
+                        "internal_error: potion reward lifecycle invariant failed");
+            }
+            return finish_mutating_step(BridgeStage::POTION_REWARDS);
+        }
+
+        if (stage_ == BridgeStage::MAP) {
+            if (!is_map_action(*context_, action_id)) {
                 throw std::invalid_argument(
                         "unknown_action: action is not legal for current decision");
             }
             throw std::runtime_error(
-                    "unsupported_phase: reward claiming is not implemented");
+                    "unsupported_phase: map actions are not implemented");
         }
 
         const std::size_t action_count = stage_ == BridgeStage::INTRO
@@ -459,21 +654,12 @@ public:
         }
 
         context_->chooseEventOption(1);
-        if (!is_expected_three_potion_reward(*context_)) {
+        if (!is_expected_potion_reward_lifecycle(*context_)) {
             faulted_ = true;
             throw std::runtime_error(
                     "internal_error: three-potion option reached an unexpected state");
         }
-        try {
-            auto decision = build_decision(
-                    *context_, BridgeStage::POTION_REWARDS, step_index_ + 1);
-            stage_ = BridgeStage::POTION_REWARDS;
-            ++step_index_;
-            return decision;
-        } catch (...) {
-            faulted_ = true;
-            throw;
-        }
+        return finish_mutating_step(BridgeStage::POTION_REWARDS);
     }
 
     void close() {
@@ -482,6 +668,18 @@ public:
     }
 
 private:
+    py::object finish_mutating_step(BridgeStage next_stage) {
+        try {
+            auto decision = build_decision(*context_, next_stage, step_index_ + 1);
+            stage_ = next_stage;
+            ++step_index_;
+            return decision;
+        } catch (...) {
+            faulted_ = true;
+            throw;
+        }
+    }
+
     void require_open() const {
         if (closed_) {
             throw std::runtime_error("closed_session");
