@@ -12,6 +12,7 @@
 #include "constants/Relics.h"
 #include "constants/Rooms.h"
 #include "game/GameContext.h"
+#include "game/Neow.h"
 
 namespace py = pybind11;
 
@@ -20,6 +21,11 @@ namespace {
 constexpr const char *BRIDGE_PROTOCOL_VERSION = "sts-bridge/1";
 constexpr const char *OBSERVATION_SCHEMA_VERSION = "game-ai-rl.observation/1.0";
 constexpr const char *ACTION_SCHEMA_VERSION = "game-ai-rl.action/1.0";
+
+enum class BridgeStage {
+    INTRO,
+    NEOW_OPTIONS,
+};
 
 py::object freeze(py::dict value) {
     return py::module_::import("types").attr("MappingProxyType")(std::move(value));
@@ -166,21 +172,98 @@ py::object build_intro_screen() {
     return freeze(std::move(screen));
 }
 
-py::tuple build_intro_actions() {
-    py::dict arguments;
-    arguments["choice_index"] = 0;
+const char *neow_bonus_id(sts::Neow::Bonus bonus) {
+    switch (bonus) {
+        case sts::Neow::Bonus::THREE_CARDS: return "THREE_CARDS";
+        case sts::Neow::Bonus::ONE_RANDOM_RARE_CARD: return "ONE_RANDOM_RARE_CARD";
+        case sts::Neow::Bonus::REMOVE_CARD: return "REMOVE_CARD";
+        case sts::Neow::Bonus::UPGRADE_CARD: return "UPGRADE_CARD";
+        case sts::Neow::Bonus::TRANSFORM_CARD: return "TRANSFORM_CARD";
+        case sts::Neow::Bonus::RANDOM_COLORLESS: return "RANDOM_COLORLESS";
+        case sts::Neow::Bonus::THREE_SMALL_POTIONS: return "THREE_SMALL_POTIONS";
+        case sts::Neow::Bonus::RANDOM_COMMON_RELIC: return "RANDOM_COMMON_RELIC";
+        case sts::Neow::Bonus::TEN_PERCENT_HP_BONUS: return "TEN_PERCENT_HP_BONUS";
+        case sts::Neow::Bonus::THREE_ENEMY_KILL: return "THREE_ENEMY_KILL";
+        case sts::Neow::Bonus::HUNDRED_GOLD: return "HUNDRED_GOLD";
+        case sts::Neow::Bonus::RANDOM_COLORLESS_2: return "RANDOM_COLORLESS_2";
+        case sts::Neow::Bonus::REMOVE_TWO: return "REMOVE_TWO";
+        case sts::Neow::Bonus::ONE_RARE_RELIC: return "ONE_RARE_RELIC";
+        case sts::Neow::Bonus::THREE_RARE_CARDS: return "THREE_RARE_CARDS";
+        case sts::Neow::Bonus::TWO_FIFTY_GOLD: return "TWO_FIFTY_GOLD";
+        case sts::Neow::Bonus::TRANSFORM_TWO_CARDS: return "TRANSFORM_TWO_CARDS";
+        case sts::Neow::Bonus::TWENTY_PERCENT_HP_BONUS: return "TWENTY_PERCENT_HP_BONUS";
+        case sts::Neow::Bonus::BOSS_RELIC: return "BOSS_RELIC";
+        case sts::Neow::Bonus::INVALID:
+            break;
+    }
+    throw std::runtime_error("internal_error: invalid Neow bonus");
+}
 
-    py::dict action;
-    action["action_id"] = "choose:0";
-    action["kind"] = "choose";
-    action["arguments"] = freeze(std::move(arguments));
+const char *neow_drawback_id(sts::Neow::Drawback drawback) {
+    switch (drawback) {
+        case sts::Neow::Drawback::NONE: return "NONE";
+        case sts::Neow::Drawback::TEN_PERCENT_HP_LOSS: return "TEN_PERCENT_HP_LOSS";
+        case sts::Neow::Drawback::NO_GOLD: return "NO_GOLD";
+        case sts::Neow::Drawback::CURSE: return "CURSE";
+        case sts::Neow::Drawback::PERCENT_DAMAGE: return "PERCENT_DAMAGE";
+        case sts::Neow::Drawback::LOSE_STARTER_RELIC: return "LOSE_STARTER_RELIC";
+        case sts::Neow::Drawback::INVALID:
+            break;
+    }
+    throw std::runtime_error("internal_error: invalid Neow drawback");
+}
 
+py::object build_neow_options_screen(const sts::GameContext &context) {
+    py::list options;
+    for (std::size_t index = 0; index < context.info.neowRewards.size(); ++index) {
+        const auto &reward = context.info.neowRewards.at(index);
+        const std::string bonus = neow_bonus_id(reward.r);
+        const std::string drawback = neow_drawback_id(reward.d);
+
+        py::dict option;
+        option["choice_index"] = index;
+        option["option_id"] = bonus + ":" + drawback;
+        option["bonus_id"] = bonus;
+        option["drawback_id"] = drawback;
+        option["enabled"] = true;
+        options.append(freeze(std::move(option)));
+    }
+
+    py::dict screen;
+    screen["event_id"] = "NEOW";
+    screen["stage"] = "options";
+    screen["options"] = tuple_from(options);
+    return freeze(std::move(screen));
+}
+
+py::tuple build_choose_actions(std::size_t count) {
     py::list actions;
-    actions.append(freeze(std::move(action)));
+    for (std::size_t index = 0; index < count; ++index) {
+        py::dict arguments;
+        arguments["choice_index"] = index;
+
+        py::dict action;
+        action["action_id"] = "choose:" + std::to_string(index);
+        action["kind"] = "choose";
+        action["arguments"] = freeze(std::move(arguments));
+        actions.append(freeze(std::move(action)));
+    }
     return tuple_from(actions);
 }
 
-py::object build_intro_decision(const sts::GameContext &context) {
+bool is_choose_action(const std::string &action_id, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) {
+        if (action_id == "choose:" + std::to_string(index)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+py::object build_decision(
+        const sts::GameContext &context,
+        BridgeStage stage,
+        std::uint64_t step_index) {
     if (context.screenState != sts::ScreenState::EVENT_SCREEN || context.curEvent != sts::Event::NEOW) {
         throw std::runtime_error("internal_error: expected Neow event");
     }
@@ -195,16 +278,21 @@ py::object build_intro_decision(const sts::GameContext &context) {
     state["relics"] = build_relics(context);
     state["potions"] = build_potions(context);
     state["map"] = build_map(context);
-    state["screen"] = build_intro_screen();
+    if (stage == BridgeStage::INTRO) {
+        state["screen"] = build_intro_screen();
+    } else {
+        state["screen"] = build_neow_options_screen(context);
+    }
 
     py::dict decision;
     decision["bridge_protocol_version"] = BRIDGE_PROTOCOL_VERSION;
     decision["observation_schema_version"] = OBSERVATION_SCHEMA_VERSION;
     decision["action_schema_version"] = ACTION_SCHEMA_VERSION;
-    decision["step_index"] = 0;
+    decision["step_index"] = step_index;
     decision["phase"] = "event";
     decision["state"] = freeze(std::move(state));
-    decision["legal_actions"] = build_intro_actions();
+    decision["legal_actions"] = build_choose_actions(
+            stage == BridgeStage::INTRO ? 1 : context.info.neowRewards.size());
     return freeze(std::move(decision));
 }
 
@@ -226,7 +314,7 @@ public:
                 sts::CharacterClass::IRONCLAD,
                 seed_control,
                 ascension);
-        auto decision = build_intro_decision(*context);
+        auto decision = build_decision(*context, stage_, step_index_);
         context_ = std::move(context);
         return decision;
     }
@@ -236,7 +324,32 @@ public:
         if (!context_) {
             throw std::runtime_error("session_not_reset");
         }
-        return build_intro_decision(*context_);
+        return build_decision(*context_, stage_, step_index_);
+    }
+
+    py::object step(std::uint64_t expected_step_index, const std::string &action_id) {
+        require_open();
+        if (!context_) {
+            throw std::runtime_error("session_not_reset");
+        }
+        if (expected_step_index != step_index_) {
+            throw std::runtime_error("stale_action: step index does not match current decision");
+        }
+
+        const std::size_t action_count = stage_ == BridgeStage::INTRO
+                ? 1
+                : context_->info.neowRewards.size();
+        if (!is_choose_action(action_id, action_count)) {
+            throw std::invalid_argument("unknown_action: action is not legal for current decision");
+        }
+        if (stage_ == BridgeStage::NEOW_OPTIONS) {
+            throw std::runtime_error(
+                    "unsupported_phase: B2 exposes Neow choices but does not execute them");
+        }
+
+        stage_ = BridgeStage::NEOW_OPTIONS;
+        ++step_index_;
+        return build_decision(*context_, stage_, step_index_);
     }
 
     void close() {
@@ -252,6 +365,8 @@ private:
     }
 
     std::unique_ptr<sts::GameContext> context_;
+    BridgeStage stage_ = BridgeStage::INTRO;
+    std::uint64_t step_index_ = 0;
     bool closed_ = false;
 };
 
@@ -268,5 +383,8 @@ PYBIND11_MODULE(game_ai_rl_sts_bridge, module) {
                  py::arg("ascension"),
                  py::arg("seed_control"))
             .def("current", &BridgeSession::current)
+            .def("step", &BridgeSession::step,
+                 py::arg("expected_step_index"),
+                 py::arg("action_id"))
             .def("close", &BridgeSession::close);
 }
