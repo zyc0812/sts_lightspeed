@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B3 reward-lifecycle smoke and privacy checks for game_ai_rl_sts_bridge."""
+"""B3 map-to-combat smoke and privacy checks for game_ai_rl_sts_bridge."""
 
 from __future__ import annotations
 
@@ -396,10 +396,117 @@ def main() -> None:
     assert session.current() == map_decision
     expect_error("unknown_action", session.step, 6, "choose:99")
     assert session.current() == map_decision
-    expect_error("unsupported_phase", session.step, 6, "choose:0")
+    expect_error("unsupported_phase", session.step, 6, "choose:1")
     assert session.current() == map_decision
     expect_error("unsupported_phase", session.step, 6, "return")
     assert session.current() == map_decision
+    expect_error("unsupported_phase", session.step, 6, "use_potion:1")
+    assert session.current() == map_decision
+
+    combat_decision = session.step(6, "choose:0")
+    assert combat_decision["step_index"] == 7
+    assert combat_decision["phase"] == "combat"
+    assert combat_decision["state"]["run"] == {
+        "character": "IRONCLAD",
+        "ascension": 0,
+        "act": 1,
+        "floor": 1,
+        "boss": "SLIME_BOSS",
+    }
+    assert combat_decision["state"]["player"] == {
+        "hp": 80,
+        "max_hp": 80,
+        "gold": 99,
+        "keys": {"ruby": False, "emerald": False, "sapphire": False},
+        "energy": 3,
+        "block": 0,
+    }
+    assert combat_decision["state"]["map"]["current_node"] == {
+        "x": 1,
+        "y": 0,
+        "room": "MONSTER",
+    }
+    combat_potions = combat_decision["state"]["potions"]
+    assert [potion["id"] for potion in combat_potions] == [
+        "Heart Of Iron",
+        "Fruit Juice",
+        "Elixir Potion",
+    ]
+    assert all(potion["can_use"] for potion in combat_potions)
+    assert all(potion["can_discard"] for potion in combat_potions)
+    assert not any(potion["requires_target"] for potion in combat_potions)
+
+    combat = combat_decision["state"]["screen"]
+    assert combat["encounter_id"] == "CULTIST"
+    assert combat["turn"] == 1
+    assert combat["player"] == {
+        "hp": 80,
+        "max_hp": 80,
+        "energy": 3,
+        "block": 0,
+    }
+    assert combat["monsters"] == (
+        {
+            "monster_index": 0,
+            "id": "CULTIST",
+            "hp": 51,
+            "max_hp": 51,
+            "block": 0,
+            "is_gone": False,
+            "half_dead": False,
+            "targetable": True,
+            "intent_id": "CULTIST_INCANTATION",
+            "base_damage": None,
+            "adjusted_damage": None,
+            "attack_count": None,
+        },
+    )
+    assert [card["id"] for card in combat["hand"]] == [
+        "STRIKE_RED",
+        "STRIKE_RED",
+        "BASH",
+        "DEFEND_RED",
+        "DEFEND_RED",
+    ]
+    assert all(card["is_playable"] for card in combat["hand"])
+    assert [card["id"] for card in combat["draw_pile"]] == [
+        "DEFEND_RED",
+        "DEFEND_RED",
+        "STRIKE_RED",
+        "STRIKE_RED",
+        "STRIKE_RED",
+    ]
+    assert combat["discard_pile"] == ()
+    assert combat["exhaust_pile"] == ()
+    assert len(combat["hand"]) + len(combat["draw_pile"]) == 10
+
+    combat_action_ids = [
+        action["action_id"] for action in combat_decision["legal_actions"]
+    ]
+    assert combat_action_ids == [
+        "play:0:target:0",
+        "play:1:target:0",
+        "play:2:target:0",
+        "play:3",
+        "play:4",
+        "end_turn",
+        "use_potion:0",
+        "discard_potion:0",
+        "use_potion:1",
+        "discard_potion:1",
+        "use_potion:2",
+        "discard_potion:2",
+    ]
+    assert len(combat_action_ids) == len(set(combat_action_ids))
+    assert_safe_tree(combat_decision)
+    assert session.current() == combat_decision
+    expect_error("stale_action", session.step, 6, "choose:0")
+    assert session.current() == combat_decision
+    expect_error("unknown_action", session.step, 7, "play:99")
+    assert session.current() == combat_decision
+    for action_id in combat_action_ids:
+        expect_error("unsupported_phase", session.step, 7, action_id)
+        assert session.current() == combat_decision
 
     unsupported_seed = bridge.BridgeSession()
     unsupported_seed.reset("IRONCLAD", 0, 3)
@@ -415,16 +522,18 @@ def main() -> None:
     session.close()
     expect_error("closed_session", session.current)
     expect_error("closed_session", session.reset, "IRONCLAD", 0, 1)
-    expect_error("closed_session", session.step, 6, "choose:0")
+    expect_error("closed_session", session.step, 7, "end_turn")
 
     print(
         "safe bridge smoke passed:",
-        f"phase={map_decision['phase']}",
-        f"actions={len(map_decision['legal_actions'])}",
-        f"potions={sum(potion['id'] is not None for potion in map_decision['state']['potions'])}",
-        f"map_choices={len(map_decision['state']['screen']['options'])}",
-        f"deck={len(state['deck'])}",
-        f"map_nodes={len(state['map']['visible_nodes'])}",
+        f"phase={combat_decision['phase']}",
+        f"actions={len(combat_decision['legal_actions'])}",
+        f"potions={sum(potion['id'] is not None for potion in combat_decision['state']['potions'])}",
+        f"encounter={combat['encounter_id']}",
+        f"turn={combat['turn']}",
+        f"hand={len(combat['hand'])}",
+        f"draw={len(combat['draw_pile'])}",
+        f"monster_hp={combat['monsters'][0]['hp']}",
     )
 
 
