@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B1 smoke and privacy checks for game_ai_rl_sts_bridge."""
+"""B2 smoke and privacy checks for game_ai_rl_sts_bridge."""
 
 from __future__ import annotations
 
@@ -106,9 +106,12 @@ def main() -> None:
 
     session = bridge.BridgeSession()
     public_session_names = {name for name in dir(session) if not name.startswith("_")}
-    assert public_session_names == {"close", "current", "reset"}, public_session_names
+    assert public_session_names == {"close", "current", "reset", "step"}, (
+        public_session_names
+    )
     assert not hasattr(session, "__dict__")
     expect_error("session_not_reset", session.current)
+    expect_error("session_not_reset", session.step, 0, "choose:0")
 
     invalid_character = bridge.BridgeSession()
     expect_error("unsupported_character", invalid_character.reset, "SILENT", 0, 1)
@@ -186,18 +189,77 @@ def main() -> None:
     assert current == decision
     assert current is not decision
     expect_error("session_already_reset", session.reset, "IRONCLAD", 0, 1)
-    assert not hasattr(session, "step")
     assert not hasattr(session, "result")
+
+    expect_error("unknown_action", session.step, 0, "choose:99")
+    assert session.current() == decision
+
+    options_decision = session.step(0, "choose:0")
+    assert options_decision["step_index"] == 1
+    assert options_decision["phase"] == "event"
+    assert options_decision["state"]["screen"]["event_id"] == "NEOW"
+    assert options_decision["state"]["screen"]["stage"] == "options"
+
+    options = options_decision["state"]["screen"]["options"]
+    assert len(options) == 4
+    assert [option["choice_index"] for option in options] == [0, 1, 2, 3]
+    assert options == (
+        {
+            "choice_index": 0,
+            "option_id": "RANDOM_COLORLESS:NONE",
+            "bonus_id": "RANDOM_COLORLESS",
+            "drawback_id": "NONE",
+            "enabled": True,
+        },
+        {
+            "choice_index": 1,
+            "option_id": "THREE_SMALL_POTIONS:NONE",
+            "bonus_id": "THREE_SMALL_POTIONS",
+            "drawback_id": "NONE",
+            "enabled": True,
+        },
+        {
+            "choice_index": 2,
+            "option_id": "RANDOM_COLORLESS_2:TEN_PERCENT_HP_LOSS",
+            "bonus_id": "RANDOM_COLORLESS_2",
+            "drawback_id": "TEN_PERCENT_HP_LOSS",
+            "enabled": True,
+        },
+        {
+            "choice_index": 3,
+            "option_id": "BOSS_RELIC:LOSE_STARTER_RELIC",
+            "bonus_id": "BOSS_RELIC",
+            "drawback_id": "LOSE_STARTER_RELIC",
+            "enabled": True,
+        },
+    )
+    assert options_decision["legal_actions"] == tuple(
+        {
+            "action_id": f"choose:{index}",
+            "kind": "choose",
+            "arguments": {"choice_index": index},
+        }
+        for index in range(4)
+    )
+    assert_safe_tree(options_decision)
+
+    expect_error("stale_action", session.step, 0, "choose:0")
+    assert session.current() == options_decision
+    expect_error("unknown_action", session.step, 1, "choose:99")
+    assert session.current() == options_decision
+    expect_error("unsupported_phase", session.step, 1, "choose:0")
+    assert session.current() == options_decision
 
     session.close()
     session.close()
     expect_error("closed_session", session.current)
     expect_error("closed_session", session.reset, "IRONCLAD", 0, 1)
+    expect_error("closed_session", session.step, 1, "choose:0")
 
     print(
         "safe bridge smoke passed:",
-        f"phase={decision['phase']}",
-        f"actions={len(decision['legal_actions'])}",
+        f"phase={options_decision['phase']}",
+        f"actions={len(options_decision['legal_actions'])}",
         f"deck={len(state['deck'])}",
         f"map_nodes={len(state['map']['visible_nodes'])}",
     )

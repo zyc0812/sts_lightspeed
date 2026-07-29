@@ -3,16 +3,19 @@
 This fork contains an isolated Python extension for the `game-ai-rl` simulator
 evaluation. It is not a replacement for the original `slaythespire` binding.
 
-## B1 scope
+## B2 scope
 
 The `game_ai_rl_sts_bridge` module exports only `BridgeSession`. The first
 implementation supports:
 
 - `reset(character="IRONCLAD", ascension=0, seed_control=...)`;
 - `current()` without advancing simulator state or RNG;
+- `step(expected_step_index, action_id)` for the synthetic Neow intro;
+- stale, unknown, and repeated-action rejection without state mutation;
 - idempotent `close()`;
 - an immutable, visible-only opening decision with one synthetic Neow intro
-  action matching the live backend's first decision.
+  action matching the live backend's first decision;
+- a second immutable decision containing four structured Neow options.
 
 The returned decision uses these versions:
 
@@ -26,8 +29,10 @@ tuples. They are detached copies and never reference the private
 RNGs, draw order, action queues, agents, search outputs, internal action bits,
 or direct state mutation helpers.
 
-`step()` and `result()` are intentionally absent in B1. The Neow intro action
-will be implemented with stale and unknown action checks in B2.
+`result()` remains intentionally absent. B2 exposes the four generated Neow
+choices but deliberately rejects their execution with `unsupported_phase`.
+Executing a reward choice is enabled only after its possible next screens can
+all be serialized without hidden state or an implicit fallback action.
 
 ## Build and smoke test
 
@@ -35,14 +40,15 @@ Configure against Python 3.12 with pybind11's modern FindPython mode, build the
 safe target, and run its dedicated smoke target:
 
 ```bash
-cmake -S . -B /tmp/sts-lightspeed-bridge-b1-build \
+cmake -S . -B /tmp/sts-lightspeed-bridge-b2-build \
   -DPYBIND11_FINDPYTHON=ON \
   -DPython_EXECUTABLE=/home/zyc59/projects/slaythespiremodel/game-ai-rl/.venv/bin/python \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/sts-lightspeed-bridge-b1-build \
+cmake --build /tmp/sts-lightspeed-bridge-b2-build \
   --target game-ai-rl-safe-bridge-smoke --parallel 4
 ```
 
-The smoke test checks the fixed-seed opening summary, recursive immutability,
-forbidden keys, module and session `dir()` surfaces, lifecycle errors, and
-dynamic symbols. It does not read save files or invoke an upstream agent.
+The smoke test checks the fixed-seed opening and four-option summaries,
+recursive immutability, stale/unknown/repeated action rejection, failure
+atomicity, module and session `dir()` surfaces, lifecycle errors, and dynamic
+symbols. It does not read save files or invoke an upstream agent.
