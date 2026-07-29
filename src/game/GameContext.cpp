@@ -12,7 +12,6 @@
 #include "combat/BattleContext.h"
 #include "game/SaveFile.h"
 #include "game/Game.h"
-#include "sim/PrintHelpers.h"
 #include "sts_common.h"
 
 using namespace sts;
@@ -2648,7 +2647,7 @@ void GameContext::chooseEventOption(int idx) {
                 regainControl();
 
             } else {
-                std::cerr << idx << " " << *this << std::endl;
+                std::cerr << "invalid Dead Adventurer option: " << idx << std::endl;
                 assert(false);
             }
             break;
@@ -3832,4 +3831,3 @@ void GameContext::regainControl() {
     }
     regainControlAction(*this);
 }
-

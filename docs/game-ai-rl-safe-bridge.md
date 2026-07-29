@@ -3,7 +3,7 @@
 This fork contains an isolated Python extension for the `game-ai-rl` simulator
 evaluation. It is not a replacement for the original `slaythespire` binding.
 
-## B3 map-to-combat scope
+## B4 first-combat-action scope
 
 The `game_ai_rl_sts_bridge` module exports only `BridgeSession`. The first
 implementation supports:
@@ -29,7 +29,12 @@ implementation supports:
   private `BattleContext` before returning a combat decision;
 - a visible-only first-turn combat snapshot containing the player, Cultist,
   hand, canonicalized draw-pile contents, empty discard/exhaust piles, and 12
-  structured legal actions.
+  structured legal actions;
+- execution of only the reviewed `play:0:target:0` Strike through the core
+  battle card queue and action loop;
+- exact validation of the resulting first-turn decision: two energy, four
+  cards in hand, one Strike in discard, an unchanged draw-pile composition,
+  and the Cultist at 45 HP.
 
 The returned decision uses these versions:
 
@@ -45,14 +50,18 @@ or direct state mutation helpers.
 
 `result()` remains intentionally absent. Other Neow choices, nonzero current
 reward indices, potion use/discard, the second map route, map return, and every
-combat action deliberately return `unsupported_phase`. The private
-`BattleContext` is owned by `BridgeSession` and is never exposed to Python.
-The bridge does not execute a choice until that exact next screen has a
-reviewed serializer.
+combat action other than the one reviewed initial Strike deliberately return
+`unsupported_phase`. After that Strike, every remaining combat action is again
+non-executable. The private `BattleContext` is owned by `BridgeSession` and is
+never exposed to Python. The bridge does not execute a choice until that exact
+next screen has a reviewed serializer and invariant guard.
 
 The safe target still does not link `src/sim` or any search implementation.
 The core card manager's assertion-only search-stack logging dependency was
 removed while retaining its assertions and local battle-state diagnostics.
+The game context's invalid Dead Adventurer assertion now prints a local error
+instead of the simulator-wide context dump, removing its Debug-build dependency
+on `src/sim/PrintHelpers.cpp` while preserving the assertion.
 Five core translation units now include the standard `<algorithm>` header they
 directly require; this is needed by GCC 15 and does not change game rules.
 
@@ -62,20 +71,22 @@ Configure against Python 3.12 with pybind11's modern FindPython mode, build the
 safe target, and run its dedicated smoke target:
 
 ```bash
-cmake -S . -B /tmp/sts-lightspeed-bridge-b3-map-combat-build \
+cmake -S . -B /tmp/sts-lightspeed-bridge-b4-first-action-build \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DPYBIND11_FINDPYTHON=ON \
   -DPython_EXECUTABLE=/path/to/game-ai-rl/.venv/bin/python \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/sts-lightspeed-bridge-b3-map-combat-build \
+cmake --build /tmp/sts-lightspeed-bridge-b4-first-action-build \
   --target game-ai-rl-safe-bridge-smoke --parallel 4
 ```
 
 The smoke test checks the fixed-seed opening, four-option, three-potion reward,
 reward reindexing, filled potion slots, cross-screen actions, map summaries,
 the reviewed x=1 route, first-floor Cultist context, canonical draw pile, and
-the complete 12-action first-combat boundary. It also checks recursive
-immutability; stale, unknown, repeated, and unsupported action rejection;
-failure atomicity; module and session `dir()` surfaces; lifecycle errors; and
-dynamic symbols. It stops before executing any combat action and does not read
-save files or invoke an upstream agent.
+the complete 12-action first-combat boundary. It then executes only the
+reviewed Strike and checks the exact energy, hand, discard, monster HP, and
+11-action next decision. It also checks recursive immutability; stale, unknown,
+repeated, and unsupported action rejection; failure atomicity; module and
+session `dir()` surfaces; lifecycle errors; and dynamic symbols. It stops
+before a second combat action and does not read save files or invoke an
+upstream agent.
